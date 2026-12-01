@@ -463,8 +463,8 @@ public class ContributionInjector {
         }
         ITrackerService trackerService = PlatformContext.getPlatform().lookupService(ITrackerService.class);
         IContributionsManager manager = trackerService.getWorkflowManager().getContributionsManager();
-        Class<?> holderClass = Reflect.loadClass(TRACKER_BUNDLE, "com.polarion.alm.tracker.internal.workflow.ContributionHolder");
-        Class<?> parameterClass = Reflect.loadClass(TRACKER_BUNDLE, "com.polarion.alm.tracker.internal.workflow.Parameter");
+        Class<?> holderClass = Reflect.loadClass(TRACKER_BUNDLE, "com.polarion.alm.tracker.ipi.workflow.ContributionHolder");
+        Class<?> parameterClass = Reflect.loadClass(TRACKER_BUNDLE, "com.polarion.alm.tracker.ipi.workflow.Parameter");
 
         for (ExtensionDescriptor.WorkflowFunction function : functions) {
             Class<?> functionClass = loadClass(bundle, function.className());
