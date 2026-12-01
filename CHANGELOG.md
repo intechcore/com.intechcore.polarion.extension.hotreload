@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- A rescan that changed administration pages failed on Polarion 2612: the extension did not find the
+  HiveMind registry behind the Guice platform of Polarion 2612.
+
 ## [0.1.0] - 2026-11-26
 
 ### Added
