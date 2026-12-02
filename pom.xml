@@ -5,7 +5,7 @@
     <parent>
         <groupId>ch.sbb.polarion.extensions</groupId>
         <artifactId>ch.sbb.polarion.extension.generic</artifactId>
-        <version>16.4.0</version>
+        <version>17.0.0</version>
     </parent>
 
     <groupId>com.intechcore.polarion.extensions</groupId>
@@ -44,6 +44,22 @@
         <url>https://github.com/intechcore/com.intechcore.polarion.extension.hotreload/issues</url>
     </issueManagement>
 
+    <repositories>
+        <repository>
+            <id>polarion-opensource</id>
+            <name>sbb.jfrog.io/artifactory/polarion-opensource-mvn</name>
+            <url>https://sbb.jfrog.io/artifactory/polarion-opensource-mvn</url>
+            <releases>
+                <enabled>true</enabled>
+                <updatePolicy>never</updatePolicy>
+            </releases>
+            <snapshots>
+                <enabled>true</enabled>
+                <updatePolicy>always</updatePolicy>
+            </snapshots>
+        </repository>
+    </repositories>
+
     <properties>
         <maven.compiler.release>21</maven.compiler.release>
 
@@ -69,6 +85,8 @@
         <!-- inject/** writes into live Tomcat and HiveMind singletons; only a rescan on a running Polarion tests it.
              The parent's entry is restated because the property replaces it. -->
         <sonar.coverage.exclusions>**/rest/controller/**,**/hotreload/inject/**</sonar.coverage.exclusions>
+
+        <central-publishing-maven-plugin.version>0.12.0</central-publishing-maven-plugin.version>
     </properties>
 
     <dependencies>
@@ -94,6 +112,27 @@
             <scope>provided</scope>
         </dependency>
     </dependencies>
+
+    <profiles>
+        <profile>
+            <id>central-publishing</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.sonatype.central</groupId>
+                        <artifactId>central-publishing-maven-plugin</artifactId>
+                        <version>${central-publishing-maven-plugin.version}</version>
+                        <extensions>true</extensions>
+                        <configuration>
+                            <publishingServerId>sonatype-central</publishingServerId>
+                            <autoPublish>true</autoPublish>
+                            <waitUntil>published</waitUntil>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 
     <build>
         <plugins>

@@ -2,7 +2,7 @@ package com.intechcore.polarion.extension.hotreload.inject;
 
 import com.intechcore.polarion.extension.hotreload.internal.Reflect;
 import com.polarion.alm.tracker.ITrackerService;
-import com.polarion.alm.tracker.internal.workflow.ContributionHolder;
+import com.polarion.alm.tracker.ipi.workflow.ContributionHolder;
 import com.polarion.alm.tracker.internal.workflow.ContributionsManager;
 import com.polarion.platform.core.IPlatform;
 import com.polarion.platform.core.PlatformContext;

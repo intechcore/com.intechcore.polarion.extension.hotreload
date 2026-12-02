@@ -32,6 +32,7 @@ public class ContributionInjector {
     private static final String UI_BUNDLE = "com.polarion.alm.ui";
     private static final String WIKI_BUNDLE = "com.polarion.alm.wiki";
     private static final String GUICE_BUNDLE = "com.polarion.platform.guice";
+    private static final String GUICE_PLATFORM = "com.polarion.platform.guice.ipi.GuicePlatform";
     private static final String TRACKER_BUNDLE = "com.polarion.alm.tracker";
     private static final String INSTANCE_PREFIX = "instance:";
 
@@ -173,7 +174,7 @@ public class ContributionInjector {
      * known entries keep their declared position, new ones go to the end.
      */
     private void syncAdministrationPagesConfiguration(@NotNull List<Object> menu) {
-        Object registry = Reflect.call(PlatformContext.getPlatform(), "getRegistry");
+        Object registry = Reflect.call(hiveMindPlatform(), "getRegistry");
         Object infrastructure = Reflect.getField(registry, "_infrastructure");
         Object point = castMap(Reflect.getField(infrastructure, "_configurationPoints")).get(ExtensionDescriptor.ADMINISTRATION_PAGE_EXTENDERS);
         if (point == null) {
@@ -463,8 +464,8 @@ public class ContributionInjector {
         }
         ITrackerService trackerService = PlatformContext.getPlatform().lookupService(ITrackerService.class);
         IContributionsManager manager = trackerService.getWorkflowManager().getContributionsManager();
-        Class<?> holderClass = Reflect.loadClass(TRACKER_BUNDLE, "com.polarion.alm.tracker.internal.workflow.ContributionHolder");
-        Class<?> parameterClass = Reflect.loadClass(TRACKER_BUNDLE, "com.polarion.alm.tracker.internal.workflow.Parameter");
+        Class<?> holderClass = Reflect.loadClass(TRACKER_BUNDLE, "com.polarion.alm.tracker.ipi.workflow.ContributionHolder");
+        Class<?> parameterClass = Reflect.loadClass(TRACKER_BUNDLE, "com.polarion.alm.tracker.ipi.workflow.Parameter");
 
         for (ExtensionDescriptor.WorkflowFunction function : functions) {
             Class<?> functionClass = loadClass(bundle, function.className());
@@ -503,9 +504,22 @@ public class ContributionInjector {
 
     // --- helpers ---
 
+    /**
+     * The platform that carries the HiveMind registry. Up to Polarion 2606 that is the platform itself.
+     * Since Polarion 2612 the platform is {@code GuicePlatform}, which holds the HiveMind platform behind it.
+     */
+    @NotNull
+    static Object hiveMindPlatform() {
+        Object platform = PlatformContext.getPlatform();
+        if (!GUICE_PLATFORM.equals(platform.getClass().getName())) {
+            return platform;
+        }
+        return Reflect.callStatic(platform.getClass(), "getHiveMindPlatform");
+    }
+
     @NotNull
     private static Object guiceInstance(@NotNull String bundleSymbolicName, @NotNull String className) {
-        Class<?> guicePlatform = Reflect.loadClass(GUICE_BUNDLE, "com.polarion.platform.guice.ipi.GuicePlatform");
+        Class<?> guicePlatform = Reflect.loadClass(GUICE_BUNDLE, GUICE_PLATFORM);
         Object injector = Reflect.callStatic(guicePlatform, "getGlobalInjector");
         // Every consumer used here is bound in(Singleton.class), so this returns the live instance, not a new one.
         return Reflect.call(injector, "getInstance", Reflect.loadClass(bundleSymbolicName, className));
