@@ -86,6 +86,7 @@ class RedeployServiceTest {
     private Collection<Bundle> closureAfterTakeOut;
     private Collection<Bundle> closureBeforeRefresh;
     private RuntimeException closureFailureAfterTakeOut;
+    private RuntimeException finishFailure;
     private int closureReads;
     private final Map<Bundle, List<BundleWire>> requiredWires = new HashMap<>();
     private FrameworkEvent refreshError;
@@ -160,7 +161,12 @@ class RedeployServiceTest {
             when(tomcat.remove(anyString())).thenReturn(true);
             when(tomcat.add(any(), anyString())).thenAnswer(invocation -> tomcatAccepts);
         });
-        injectors = mockConstruction(ContributionInjector.class);
+        injectors = mockConstruction(ContributionInjector.class, (injector, ctx) -> doAnswer(invocation -> {
+            if (finishFailure != null) {
+                throw finishFailure;
+            }
+            return null;
+        }).when(injector).finish(any()));
     }
 
     @AfterEach
@@ -359,8 +365,8 @@ class RedeployServiceTest {
         RescanReport report = new RedeployService().rescan(true);
 
         assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach 2 bundle(s) that are not extension bundles "
-                + "(org.glassfish.jaxb.runtime, io.swagger-core-jakarta), "
-                + "because org.glassfish.jaxb.runtime imports dynamically package my.ext of my.ext; restart Polarion instead");
+                + "(org.glassfish.jaxb.runtime, io.swagger-core-jakarta); "
+                + "org.glassfish.jaxb.runtime imports dynamically package my.ext of my.ext; restart Polarion instead");
         verify(bundle, never()).update();
         assertThat(tomcats.constructed()).isEmpty();
     }
@@ -394,7 +400,7 @@ class RedeployServiceTest {
         RescanReport report = new RedeployService().rescan(true);
 
         assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach 1 bundle(s) that are not extension bundles "
-                + "(org.glassfish.jaxb.runtime), because org.glassfish.jaxb.runtime imports dynamically package my.ext of my.ext; "
+                + "(org.glassfish.jaxb.runtime); org.glassfish.jaxb.runtime imports dynamically package my.ext of my.ext; "
                 + "the old revisions are back, restart Polarion instead");
         verify(bundle, never()).update();
         verify(frameworkWiring, never()).refreshBundles(anyCollection(), any(FrameworkListener[].class));
@@ -523,6 +529,38 @@ class RedeployServiceTest {
         verify(frameworkWiring, never()).refreshBundles(anyCollection(), any(FrameworkListener[].class));
         assertThat(report.errors()).containsExactly("refresh skipped: Refresh would reach [my.late], which were not taken out; restart Polarion");
         assertThat(JarFingerprints.get(bundle)).isNotNull().isNotEqualTo(JarFingerprints.of(jar));
+        assertThat(JarFingerprints.get(late)).isNotNull();
+    }
+
+    @Test
+    void keepsTheReasonOfTheCallOffWhenPuttingBackFails() throws Exception {
+        Bundle bundle = extension("my.ext", 10);
+        closure = List.of(bundle);
+        closureFailureAfterTakeOut = new IllegalStateException("wiring gone");
+        finishFailure = new IllegalStateException("job factory busy");
+        changes = List.of(new BundleChange(BundleChange.Type.UPDATE, "my.ext", jarPath("my.ext.jar"), bundle));
+
+        RescanReport report = new RedeployService().rescan(true);
+
+        assertThat(report.errors()).containsExactly("IllegalStateException: the closure check failed: IllegalStateException: wiring gone; "
+                + "putting back the old revisions failed (IllegalStateException: job factory busy), restart Polarion");
+    }
+
+    @Test
+    void doesNotNameAnExtensionThatImportsDynamicallyAsTheCause() throws Exception {
+        Bundle bundle = extension("my.ext", 10);
+        Bundle other = extension("my.other", 11);
+        requires(other, bundle, "my.ext", true);
+        Bundle host = extension("com.polarion.host", 1);
+        withoutWires(host);
+        nonExtensionBundles.add(host);
+        closure = List.of(bundle, other, host);
+        changes = List.of(new BundleChange(BundleChange.Type.UPDATE, "my.ext", jarPath("my.ext.jar"), bundle));
+
+        RescanReport report = new RedeployService().rescan(true);
+
+        assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach 1 bundle(s) that are not extension bundles "
+                + "(com.polarion.host); restart Polarion instead");
     }
 
     @Test

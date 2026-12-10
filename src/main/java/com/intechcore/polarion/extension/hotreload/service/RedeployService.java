@@ -165,10 +165,16 @@ public class RedeployService {
             blockerAfterTakeOut = "the closure check failed: " + e.getClass().getSimpleName() + ": " + e.getMessage();
         }
         if (blockerAfterTakeOut != null) {
-            boolean allBack = putBackOldRevisions(closure, oldDescriptors, tomcat, injector, orphaned, log, restartRequired, adminPagesChanged);
-            throw new IllegalStateException(blockerAfterTakeOut + (allBack
-                    ? "; the old revisions are back, restart Polarion instead"
-                    : "; not every old revision is back, restart Polarion"));
+            String outcome;
+            try {
+                outcome = putBackOldRevisions(closure, oldDescriptors, tomcat, injector, orphaned, log, restartRequired, adminPagesChanged)
+                        ? "; the old revisions are back, restart Polarion instead"
+                        : "; not every old revision is back, restart Polarion";
+            } catch (RuntimeException e) {
+                logger.error("Putting back the old revisions failed", e);
+                outcome = "; putting back the old revisions failed (" + e.getClass().getSimpleName() + ": " + e.getMessage() + "), restart Polarion";
+            }
+            throw new IllegalStateException(blockerAfterTakeOut + outcome);
         }
 
         // 2. change the framework; a failure here still lets step 3 put back what resolves
@@ -195,6 +201,7 @@ public class RedeployService {
             if (blockerBeforeRefresh != null) {
                 refreshSkipped = true;
                 errors.add("refresh skipped: " + blockerBeforeRefresh + "; restart Polarion");
+                markDependentsUnfinished(frameworkWiring, existing, reloadable);
             } else {
                 // A timeout or an interrupt propagates: the refresh still runs, so nothing can be put back safely.
                 for (String error : refresh(frameworkWiring, existing)) {
@@ -280,6 +287,20 @@ public class RedeployService {
         }
         List<String> added = now.bundles().stream().filter(bundle -> !closure.contains(bundle)).map(Bundle::getSymbolicName).toList();
         return added.isEmpty() ? null : "Refresh would reach " + added + ", which were not taken out";
+    }
+
+    /**
+     * An extension that still uses a revision the skipped refresh left behind comes back in the next scan.
+     */
+    private static void markDependentsUnfinished(@NotNull FrameworkWiring frameworkWiring, @NotNull List<Bundle> existing,
+                                                 @NotNull Predicate<Bundle> reloadable) {
+        try {
+            frameworkWiring.getDependencyClosure(existing).stream()
+                    .filter(bundle -> !existing.contains(bundle) && reloadable.test(bundle) && bundle.getState() != Bundle.UNINSTALLED)
+                    .forEach(JarFingerprints::markUnfinished);
+        } catch (RuntimeException e) {
+            logger.warn("Reading the dependents of a skipped refresh failed", e);
+        }
     }
 
     /**
