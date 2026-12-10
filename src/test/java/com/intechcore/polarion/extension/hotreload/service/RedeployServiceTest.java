@@ -17,6 +17,11 @@ import org.osgi.framework.FrameworkEvent;
 import org.osgi.framework.FrameworkListener;
 import org.osgi.framework.FrameworkUtil;
 import org.osgi.framework.startlevel.BundleStartLevel;
+import org.osgi.framework.wiring.BundleCapability;
+import org.osgi.framework.wiring.BundleRequirement;
+import org.osgi.framework.wiring.BundleRevision;
+import org.osgi.framework.wiring.BundleRevisions;
+import org.osgi.framework.wiring.BundleWire;
 import org.osgi.framework.wiring.BundleWiring;
 import org.osgi.framework.wiring.FrameworkWiring;
 
@@ -78,6 +83,9 @@ class RedeployServiceTest {
     private List<BundleChange> changes = List.of();
     private final List<Bundle> nonExtensionBundles = new ArrayList<>();
     private Collection<Bundle> closure = List.of();
+    private Collection<Bundle> closureAfterTakeOut;
+    private int closureReads;
+    private final Map<Bundle, List<BundleWire>> requiredWires = new HashMap<>();
     private FrameworkEvent refreshError;
     private final List<FrameworkListener> frameworkListeners = new ArrayList<>();
     private final List<String> scannerWarnings = new ArrayList<>();
@@ -104,7 +112,8 @@ class RedeployServiceTest {
         when(context.getBundle(0)).thenReturn(systemBundle);
         when(systemBundle.adapt(FrameworkWiring.class)).thenReturn(frameworkWiring);
         when(context.getBundles()).thenAnswer(invocation -> allBundles.toArray(new Bundle[0]));
-        when(frameworkWiring.getDependencyClosure(anyCollection())).thenAnswer(invocation -> closure);
+        when(frameworkWiring.getDependencyClosure(anyCollection())).thenAnswer(invocation ->
+                ++closureReads > 1 && closureAfterTakeOut != null ? closureAfterTakeOut : closure);
         doAnswer(invocation -> frameworkListeners.add(invocation.getArgument(0))).when(context).addFrameworkListener(any());
         doAnswer(invocation -> frameworkListeners.remove(invocation.<FrameworkListener>getArgument(0))).when(context).removeFrameworkListener(any());
         // As Equinox does: errors go to the framework listeners, the refresh listener gets PACKAGES_REFRESHED only.
@@ -304,8 +313,97 @@ class RedeployServiceTest {
 
         assertThat(report.applied()).isTrue();
         assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach com.polarion.platform, "
-                + "which is not an extension bundle; restart Polarion instead");
+                + "which is not an extension bundle (com.polarion.platform depends on [my.ext]); restart Polarion instead");
         verify(bundle, never()).update();
+    }
+
+    @Test
+    void namesTheWireOfAPlatformBundleThatImportsFromTheChangedBundle() throws Exception {
+        Bundle bundle = extension("my.ext", 10);
+        Bundle platform = extension("com.polarion.platform", 1);
+        nonExtensionBundles.add(platform);
+        requires(platform, bundle, "my.ext.api", false);
+        closure = List.of(bundle, platform);
+        changes = List.of(new BundleChange(BundleChange.Type.UPDATE, "my.ext", jarPath("my.ext.jar"), bundle));
+
+        RescanReport report = new RedeployService().rescan(true);
+
+        assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach com.polarion.platform, "
+                + "which is not an extension bundle (com.polarion.platform requires package my.ext.api of my.ext); restart Polarion instead");
+        verify(bundle, never()).update();
+        assertThat(tomcats.constructed()).isEmpty();
+    }
+
+    @Test
+    void refusesWhenAPlatformBundleImportsDynamicallyFromTheChangedBundle() throws Exception {
+        // As org.glassfish.jaxb.runtime on Polarion 2612: DynamicImport-Package: * wires it to the package of a workflow function.
+        Bundle bundle = extension("my.ext", 10);
+        Bundle jaxb = extension("org.glassfish.jaxb.runtime", 2);
+        Bundle swagger = extension("io.swagger-core-jakarta", 3);
+        nonExtensionBundles.addAll(List.of(jaxb, swagger));
+        requires(jaxb, bundle, "my.ext", true);
+        requires(swagger, jaxb, "org.glassfish.jaxb.runtime", false);
+        closure = List.of(bundle, jaxb, swagger);
+        changes = List.of(new BundleChange(BundleChange.Type.UPDATE, "my.ext", jarPath("my.ext.jar"), bundle));
+
+        RescanReport report = new RedeployService().rescan(true);
+
+        assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach 2 bundle(s) that are not extension bundles, "
+                + "because org.glassfish.jaxb.runtime imports dynamically package my.ext of my.ext; restart Polarion instead");
+        verify(bundle, never()).update();
+        assertThat(tomcats.constructed()).isEmpty();
+    }
+
+    @Test
+    void refreshesAnExtensionThatImportsDynamicallyFromTheChangedBundle() throws Exception {
+        Bundle bundle = extension("my.ext", 10);
+        Bundle other = extension("my.other", 11);
+        requires(other, bundle, "my.ext", true);
+        closure = List.of(bundle, other);
+        changes = List.of(new BundleChange(BundleChange.Type.UPDATE, "my.ext", jarPath("my.ext.jar"), bundle));
+
+        RescanReport report = new RedeployService().rescan(true);
+
+        assertThat(report.errors()).isEmpty();
+        verify(bundle).update();
+        verify(frameworkWiring).refreshBundles(anyCollection(), any(FrameworkListener[].class));
+        assertThat(report.log()).contains("dependent bundles refreshed too: [my.other]", "context /polarion/my.other added");
+    }
+
+    @Test
+    void putsTheOldRevisionsBackWhenADynamicImportAppearsWhileTheContextsAreTakenOut() throws Exception {
+        Bundle bundle = extension("my.ext", 10);
+        Bundle jaxb = extension("org.glassfish.jaxb.runtime", 2);
+        nonExtensionBundles.add(jaxb);
+        requires(jaxb, bundle, "my.ext", true);
+        closure = List.of(bundle);
+        closureAfterTakeOut = List.of(bundle, jaxb);
+        changes = List.of(new BundleChange(BundleChange.Type.UPDATE, "my.ext", jarPath("my.ext.jar"), bundle));
+
+        RescanReport report = new RedeployService().rescan(true);
+
+        assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach 1 bundle(s) that are not extension bundles, "
+                + "because org.glassfish.jaxb.runtime imports dynamically package my.ext of my.ext; the old revisions are back, restart Polarion instead");
+        verify(bundle, never()).update();
+        verify(frameworkWiring, never()).refreshBundles(anyCollection(), any(FrameworkListener[].class));
+        assertThat(report.log()).containsSubsequence("context /polarion/my.ext removed", "context /polarion/my.ext added");
+    }
+
+    @Test
+    void putsTheOldRevisionsBackWhenAnExtensionStartsToRequireTheChangedBundleMeanwhile() throws Exception {
+        Bundle bundle = extension("my.ext", 10);
+        Bundle late = extension("my.late", 11);
+        requires(late, bundle, "my.ext.api", false);
+        closure = List.of(bundle);
+        closureAfterTakeOut = List.of(bundle, late);
+        changes = List.of(new BundleChange(BundleChange.Type.UPDATE, "my.ext", jarPath("my.ext.jar"), bundle));
+
+        RescanReport report = new RedeployService().rescan(true);
+
+        assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach [my.late], which were not taken out; "
+                + "the old revisions are back, restart Polarion instead");
+        verify(bundle, never()).update();
+        assertThat(report.log()).containsSubsequence("context /polarion/my.ext removed", "context /polarion/my.ext added");
     }
 
     @Test
@@ -585,6 +683,30 @@ class RedeployServiceTest {
         when(bundle.adapt(BundleStartLevel.class)).thenReturn(mock(BundleStartLevel.class));
         allBundles.add(bundle);
         return bundle;
+    }
+
+    private void requires(Bundle requirer, Bundle provider, String packageName, boolean dynamic) {
+        BundleWire wire = mock(BundleWire.class);
+        BundleWiring providerWiring = mock(BundleWiring.class);
+        when(providerWiring.getBundle()).thenReturn(provider);
+        when(wire.getProviderWiring()).thenReturn(providerWiring);
+        BundleRequirement requirement = mock(BundleRequirement.class);
+        when(requirement.getDirectives()).thenReturn(dynamic ? Map.of("resolution", "dynamic") : Map.of());
+        when(wire.getRequirement()).thenReturn(requirement);
+        BundleCapability capability = mock(BundleCapability.class);
+        when(capability.getNamespace()).thenReturn(BundleRevision.PACKAGE_NAMESPACE);
+        when(capability.getAttributes()).thenReturn(Map.of(BundleRevision.PACKAGE_NAMESPACE, packageName));
+        when(wire.getCapability()).thenReturn(capability);
+        List<BundleWire> wires = requiredWires.computeIfAbsent(requirer, b -> new ArrayList<>());
+        wires.add(wire);
+        BundleWiring wiring = mock(BundleWiring.class);
+        when(wiring.isInUse()).thenReturn(true);
+        when(wiring.getRequiredWires(null)).thenReturn(wires);
+        BundleRevision revision = mock(BundleRevision.class);
+        when(revision.getWiring()).thenReturn(wiring);
+        BundleRevisions revisions = mock(BundleRevisions.class);
+        when(revisions.getRevisions()).thenReturn(List.of(revision));
+        when(requirer.adapt(BundleRevisions.class)).thenReturn(revisions);
     }
 
     private static Hashtable<String, String> headers(String name, String value) {
