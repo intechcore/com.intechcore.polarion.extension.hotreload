@@ -107,11 +107,11 @@ final class RefreshClosure {
                 ? String.join(", ", blocked)
                 : String.join(", ", blocked.subList(0, SHOWN_NAMES)) + " and " + (blocked.size() - SHOWN_NAMES) + " more";
         List<String> importers = dynamicBundles.stream()
-                .filter(bundle -> !reloadable.test(bundle) && reasons.get(bundle).startsWith(IMPORTS_DYNAMICALLY))
+                .filter(bundle -> reasons.get(bundle).startsWith(IMPORTS_DYNAMICALLY))
                 .map(bundle -> bundle.getSymbolicName() + " " + reasons.get(bundle))
                 .toList();
         return "Refresh would reach " + blocked.size() + " bundle(s) that are not extension bundles (" + names + ")"
-                + (importers.isEmpty() ? "" : "; " + String.join(", ", importers));
+                + (importers.isEmpty() ? "" : "; dynamic imports in the closure: " + String.join(", ", importers));
     }
 
     /**

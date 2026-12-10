@@ -320,6 +320,7 @@ public class RedeployService {
             if (descriptor == null) {
                 log.add("WARNING " + bundle.getSymbolicName() + " is not back: its old descriptors are unreadable; restart Polarion");
                 unfinished.add(bundle.getSymbolicName());
+                JarFingerprints.markUnfinished(bundle);
                 continue;
             }
             List<String> rejected = new ArrayList<>();
@@ -334,6 +335,8 @@ public class RedeployService {
                 back.add(bundle);
             } else {
                 unfinished.add(bundle.getSymbolicName());
+                // The next scan reports it, so a rescan brings it back.
+                JarFingerprints.markUnfinished(bundle);
             }
         }
         ContributionInjector.pendingSymbolicNames().stream()

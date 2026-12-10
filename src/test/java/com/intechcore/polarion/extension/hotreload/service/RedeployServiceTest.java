@@ -366,7 +366,7 @@ class RedeployServiceTest {
 
         assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach 2 bundle(s) that are not extension bundles "
                 + "(org.glassfish.jaxb.runtime, io.swagger-core-jakarta); "
-                + "org.glassfish.jaxb.runtime imports dynamically package my.ext of my.ext; restart Polarion instead");
+                + "dynamic imports in the closure: org.glassfish.jaxb.runtime imports dynamically package my.ext of my.ext; restart Polarion instead");
         verify(bundle, never()).update();
         assertThat(tomcats.constructed()).isEmpty();
     }
@@ -400,7 +400,7 @@ class RedeployServiceTest {
         RescanReport report = new RedeployService().rescan(true);
 
         assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach 1 bundle(s) that are not extension bundles "
-                + "(org.glassfish.jaxb.runtime); org.glassfish.jaxb.runtime imports dynamically package my.ext of my.ext; "
+                + "(org.glassfish.jaxb.runtime); dynamic imports in the closure: org.glassfish.jaxb.runtime imports dynamically package my.ext of my.ext; "
                 + "the old revisions are back, restart Polarion instead");
         verify(bundle, never()).update();
         verify(frameworkWiring, never()).refreshBundles(anyCollection(), any(FrameworkListener[].class));
@@ -492,6 +492,7 @@ class RedeployServiceTest {
         assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach [my.late], which were not taken out; "
                 + "not every old revision is back, restart Polarion");
         assertThat(report.log()).contains("context /polarion/my.ext NOT added, see the Polarion log");
+        assertThat(JarFingerprints.get(bundle)).isNotNull();
     }
 
     @Test
@@ -547,7 +548,8 @@ class RedeployServiceTest {
     }
 
     @Test
-    void doesNotNameAnExtensionThatImportsDynamicallyAsTheCause() throws Exception {
+    void listsTheDynamicImportsOfExtensionsToo() throws Exception {
+        // A platform bundle can require an extension that imports dynamically, so its import may be the only explanation.
         Bundle bundle = extension("my.ext", 10);
         Bundle other = extension("my.other", 11);
         requires(other, bundle, "my.ext", true);
@@ -560,7 +562,8 @@ class RedeployServiceTest {
         RescanReport report = new RedeployService().rescan(true);
 
         assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach 1 bundle(s) that are not extension bundles "
-                + "(com.polarion.host); restart Polarion instead");
+                + "(com.polarion.host); dynamic imports in the closure: my.other imports dynamically package my.ext of my.ext; "
+                + "restart Polarion instead");
     }
 
     @Test
