@@ -84,6 +84,8 @@ class RedeployServiceTest {
     private final List<Bundle> nonExtensionBundles = new ArrayList<>();
     private Collection<Bundle> closure = List.of();
     private Collection<Bundle> closureAfterTakeOut;
+    private Collection<Bundle> closureBeforeRefresh;
+    private RuntimeException closureFailureAfterTakeOut;
     private int closureReads;
     private final Map<Bundle, List<BundleWire>> requiredWires = new HashMap<>();
     private FrameworkEvent refreshError;
@@ -112,8 +114,16 @@ class RedeployServiceTest {
         when(context.getBundle(0)).thenReturn(systemBundle);
         when(systemBundle.adapt(FrameworkWiring.class)).thenReturn(frameworkWiring);
         when(context.getBundles()).thenAnswer(invocation -> allBundles.toArray(new Bundle[0]));
-        when(frameworkWiring.getDependencyClosure(anyCollection())).thenAnswer(invocation ->
-                ++closureReads > 1 && closureAfterTakeOut != null ? closureAfterTakeOut : closure);
+        when(frameworkWiring.getDependencyClosure(anyCollection())).thenAnswer(invocation -> {
+            int read = ++closureReads;
+            if (read == 2 && closureFailureAfterTakeOut != null) {
+                throw closureFailureAfterTakeOut;
+            }
+            if (read >= 3 && closureBeforeRefresh != null) {
+                return closureBeforeRefresh;
+            }
+            return read >= 2 && closureAfterTakeOut != null ? closureAfterTakeOut : closure;
+        });
         doAnswer(invocation -> frameworkListeners.add(invocation.getArgument(0))).when(context).addFrameworkListener(any());
         doAnswer(invocation -> frameworkListeners.remove(invocation.<FrameworkListener>getArgument(0))).when(context).removeFrameworkListener(any());
         // As Equinox does: errors go to the framework listeners, the refresh listener gets PACKAGES_REFRESHED only.
@@ -348,7 +358,8 @@ class RedeployServiceTest {
 
         RescanReport report = new RedeployService().rescan(true);
 
-        assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach 2 bundle(s) that are not extension bundles, "
+        assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach 2 bundle(s) that are not extension bundles "
+                + "(org.glassfish.jaxb.runtime, io.swagger-core-jakarta), "
                 + "because org.glassfish.jaxb.runtime imports dynamically package my.ext of my.ext; restart Polarion instead");
         verify(bundle, never()).update();
         assertThat(tomcats.constructed()).isEmpty();
@@ -382,8 +393,9 @@ class RedeployServiceTest {
 
         RescanReport report = new RedeployService().rescan(true);
 
-        assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach 1 bundle(s) that are not extension bundles, "
-                + "because org.glassfish.jaxb.runtime imports dynamically package my.ext of my.ext; the old revisions are back, restart Polarion instead");
+        assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach 1 bundle(s) that are not extension bundles "
+                + "(org.glassfish.jaxb.runtime), because org.glassfish.jaxb.runtime imports dynamically package my.ext of my.ext; "
+                + "the old revisions are back, restart Polarion instead");
         verify(bundle, never()).update();
         verify(frameworkWiring, never()).refreshBundles(anyCollection(), any(FrameworkListener[].class));
         assertThat(report.log()).containsSubsequence("context /polarion/my.ext removed", "context /polarion/my.ext added");
@@ -404,6 +416,113 @@ class RedeployServiceTest {
                 + "the old revisions are back, restart Polarion instead");
         verify(bundle, never()).update();
         assertThat(report.log()).containsSubsequence("context /polarion/my.ext removed", "context /polarion/my.ext added");
+    }
+
+    @Test
+    void namesTheBlockedBundlesWhenNoWireExplainsThem() throws Exception {
+        // As the platform host of a fragment: the host has no wire to the fragment, but the framework closure holds it.
+        Bundle bundle = extension("my.ext", 10);
+        List<Bundle> hosts = new ArrayList<>();
+        for (int i = 1; i <= 4; i++) {
+            Bundle host = extension("com.polarion.host" + i, i);
+            withoutWires(host);
+            hosts.add(host);
+        }
+        nonExtensionBundles.addAll(hosts);
+        List<Bundle> all = new ArrayList<>(List.of(bundle));
+        all.addAll(hosts);
+        closure = all;
+        changes = List.of(new BundleChange(BundleChange.Type.UPDATE, "my.ext", jarPath("my.ext.jar"), bundle));
+
+        RescanReport report = new RedeployService().rescan(true);
+
+        assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach 4 bundle(s) that are not extension bundles "
+                + "(com.polarion.host1, com.polarion.host2, com.polarion.host3 and 1 more); restart Polarion instead");
+    }
+
+    @Test
+    void countsAPlatformBundleWithAWireThatChangedMeanwhile() throws Exception {
+        Bundle bundle = extension("my.ext", 10);
+        Bundle platform = extension("com.polarion.platform", 1);
+        nonExtensionBundles.add(platform);
+        requires(platform, bundle, "my.ext.api", false);
+        when(requiredWires.get(platform).get(0).getProviderWiring()).thenReturn(null);
+        closure = List.of(bundle, platform);
+        changes = List.of(new BundleChange(BundleChange.Type.UPDATE, "my.ext", jarPath("my.ext.jar"), bundle));
+
+        RescanReport report = new RedeployService().rescan(true);
+
+        assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach com.polarion.platform, "
+                + "which is not an extension bundle (com.polarion.platform has a wire that changed meanwhile); restart Polarion instead");
+    }
+
+    @Test
+    void putsTheOldRevisionsBackWhenTheClosureCheckFailsAfterTheTakeOut() throws Exception {
+        Bundle bundle = extension("my.ext", 10);
+        closure = List.of(bundle);
+        closureFailureAfterTakeOut = new IllegalStateException("wiring gone");
+        changes = List.of(new BundleChange(BundleChange.Type.UPDATE, "my.ext", jarPath("my.ext.jar"), bundle));
+
+        RescanReport report = new RedeployService().rescan(true);
+
+        assertThat(report.errors()).containsExactly("IllegalStateException: the closure check failed: IllegalStateException: wiring gone; "
+                + "the old revisions are back, restart Polarion instead");
+        verify(bundle, never()).update();
+        assertThat(report.log()).containsSubsequence("context /polarion/my.ext removed", "context /polarion/my.ext added");
+    }
+
+    @Test
+    void reportsAnOldRevisionWhoseContextIsNotBack() throws Exception {
+        Bundle bundle = extension("my.ext", 10);
+        Bundle late = extension("my.late", 11);
+        requires(late, bundle, "my.ext.api", false);
+        closure = List.of(bundle);
+        closureAfterTakeOut = List.of(bundle, late);
+        tomcatAccepts = false;
+        changes = List.of(new BundleChange(BundleChange.Type.UPDATE, "my.ext", jarPath("my.ext.jar"), bundle));
+
+        RescanReport report = new RedeployService().rescan(true);
+
+        assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach [my.late], which were not taken out; "
+                + "not every old revision is back, restart Polarion");
+        assertThat(report.log()).contains("context /polarion/my.ext NOT added, see the Polarion log");
+    }
+
+    @Test
+    void doesNotPutBackDescriptorsReadFromTheNewJar() throws Exception {
+        Bundle bundle = extension("my.ext", 10);
+        when(bundle.getEntry("plugin.xml")).thenReturn(Path.of(tempDir.toString(), "missing.xml").toUri().toURL());
+        Bundle late = extension("my.late", 11);
+        requires(late, bundle, "my.ext.api", false);
+        closure = List.of(bundle);
+        closureAfterTakeOut = List.of(bundle, late);
+        changes = List.of(new BundleChange(BundleChange.Type.UPDATE, "my.ext", realJar("my.ext-2.0.jar", "my.ext"), bundle));
+
+        RescanReport report = new RedeployService().rescan(true);
+
+        assertThat(report.errors()).containsExactly("IllegalStateException: Refresh would reach [my.late], which were not taken out; "
+                + "not every old revision is back, restart Polarion");
+        assertThat(report.log()).contains("context /polarion/my.ext-from-jar removed",
+                "WARNING my.ext is not back: its old descriptors are unreadable; restart Polarion");
+        assertThat(report.log()).doesNotContain("context /polarion/my.ext-from-jar added");
+    }
+
+    @Test
+    void keepsTheChangeUnfinishedWhenTheRefreshIsSkipped() throws Exception {
+        Bundle bundle = extension("my.ext", 10);
+        Bundle late = extension("my.late", 11);
+        requires(late, bundle, "my.ext.api", false);
+        Path jar = realJar("my.ext-2.0.jar", "my.ext");
+        closure = List.of(bundle);
+        closureBeforeRefresh = List.of(bundle, late);
+        changes = List.of(new BundleChange(BundleChange.Type.UPDATE, "my.ext", jar, bundle));
+
+        RescanReport report = new RedeployService().rescan(true);
+
+        verify(bundle).update();
+        verify(frameworkWiring, never()).refreshBundles(anyCollection(), any(FrameworkListener[].class));
+        assertThat(report.errors()).containsExactly("refresh skipped: Refresh would reach [my.late], which were not taken out; restart Polarion");
+        assertThat(JarFingerprints.get(bundle)).isNotNull().isNotEqualTo(JarFingerprints.of(jar));
     }
 
     @Test
@@ -707,6 +826,17 @@ class RedeployServiceTest {
         BundleRevisions revisions = mock(BundleRevisions.class);
         when(revisions.getRevisions()).thenReturn(List.of(revision));
         when(requirer.adapt(BundleRevisions.class)).thenReturn(revisions);
+    }
+
+    private static void withoutWires(Bundle bundle) {
+        BundleWiring wiring = mock(BundleWiring.class);
+        when(wiring.isInUse()).thenReturn(true);
+        when(wiring.getRequiredWires(null)).thenReturn(List.of());
+        BundleRevision revision = mock(BundleRevision.class);
+        when(revision.getWiring()).thenReturn(wiring);
+        BundleRevisions revisions = mock(BundleRevisions.class);
+        when(revisions.getRevisions()).thenReturn(List.of(revision));
+        when(bundle.adapt(BundleRevisions.class)).thenReturn(revisions);
     }
 
     private static Hashtable<String, String> headers(String name, String value) {

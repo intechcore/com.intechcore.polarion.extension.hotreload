@@ -30,6 +30,9 @@ import java.util.function.Predicate;
  */
 final class RefreshClosure {
 
+    private static final int SHOWN_NAMES = 3;
+    private static final String IMPORTS_DYNAMICALLY = "imports dynamically ";
+
     private final Set<Bundle> staticBundles;
     private final Set<Bundle> dynamicBundles;
     private final Map<Bundle, String> reasons;
@@ -96,15 +99,19 @@ final class RefreshClosure {
                         + bundle.getSymbolicName() + " " + reasons.get(bundle) + ")";
             }
         }
-        long blocked = dynamicBundles.stream().filter(reloadable.negate()).count();
-        if (blocked == 0) {
+        List<String> blocked = dynamicBundles.stream().filter(reloadable.negate()).map(Bundle::getSymbolicName).toList();
+        if (blocked.isEmpty()) {
             return null;
         }
+        String names = blocked.size() <= SHOWN_NAMES
+                ? String.join(", ", blocked)
+                : String.join(", ", blocked.subList(0, SHOWN_NAMES)) + " and " + (blocked.size() - SHOWN_NAMES) + " more";
         List<String> importers = dynamicBundles.stream()
-                .filter(bundle -> reasons.get(bundle).startsWith("imports dynamically"))
+                .filter(bundle -> reasons.get(bundle).startsWith(IMPORTS_DYNAMICALLY))
                 .map(bundle -> bundle.getSymbolicName() + " " + reasons.get(bundle))
                 .toList();
-        return "Refresh would reach " + blocked + " bundle(s) that are not extension bundles, because " + String.join(", ", importers);
+        return "Refresh would reach " + blocked.size() + " bundle(s) that are not extension bundles (" + names + ")"
+                + (importers.isEmpty() ? "" : ", because " + String.join(", ", importers));
     }
 
     /**
@@ -117,9 +124,12 @@ final class RefreshClosure {
             return "depends on " + names(reached);
         }
         for (BundleWire wire : wires) {
-            Bundle provider = wire.getProviderWiring().getBundle();
-            if (reached.contains(provider) && !isDynamic(wire)) {
-                return describe(wire);
+            BundleWiring providerWiring = wire.getProviderWiring();
+            if (providerWiring == null) {
+                return "has a wire that changed meanwhile";
+            }
+            if (reached.contains(providerWiring.getBundle()) && !isDynamic(wire)) {
+                return describe(wire, providerWiring.getBundle());
             }
         }
         return null;
@@ -130,8 +140,9 @@ final class RefreshClosure {
         List<BundleWire> wires = requiredWires(bundle);
         if (wires != null) {
             for (BundleWire wire : wires) {
-                if (isDynamic(wire) && reached.contains(wire.getProviderWiring().getBundle())) {
-                    return describe(wire);
+                BundleWiring providerWiring = wire.getProviderWiring();
+                if (providerWiring != null && isDynamic(wire) && reached.contains(providerWiring.getBundle())) {
+                    return describe(wire, providerWiring.getBundle());
                 }
             }
         }
@@ -143,13 +154,13 @@ final class RefreshClosure {
     }
 
     @NotNull
-    private static String describe(@NotNull BundleWire wire) {
-        String provider = wire.getProviderWiring().getBundle().getSymbolicName();
+    private static String describe(@NotNull BundleWire wire, @NotNull Bundle providerBundle) {
+        String provider = providerBundle.getSymbolicName();
         Object value = wire.getCapability().getAttributes().get(wire.getCapability().getNamespace());
         String what = BundleRevision.PACKAGE_NAMESPACE.equals(wire.getCapability().getNamespace())
                 ? "package " + value + " of " + provider
                 : provider;
-        return (isDynamic(wire) ? "imports dynamically " : "requires ") + what;
+        return (isDynamic(wire) ? IMPORTS_DYNAMICALLY : "requires ") + what;
     }
 
     /**
