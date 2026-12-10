@@ -35,6 +35,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import java.util.jar.JarFile;
 
 /**
@@ -120,13 +121,13 @@ public class RedeployService {
         FrameworkWiring frameworkWiring = bundleContext.getBundle(0).adapt(FrameworkWiring.class);
 
         List<Bundle> existing = changes.stream().map(BundleChange::bundle).filter(Objects::nonNull).toList();
-        Collection<Bundle> closure = existing.isEmpty() ? List.of() : frameworkWiring.getDependencyClosure(existing);
-        for (Bundle bundle : closure) {
-            if (bundle.equals(self) || !scanner.isExtensionBundle(bundle)) {
-                throw new IllegalStateException("Refresh would reach " + bundle.getSymbolicName()
-                        + ", which is not an extension bundle; restart Polarion instead");
-            }
+        Predicate<Bundle> reloadable = bundle -> !bundle.equals(self) && scanner.isExtensionBundle(bundle);
+        RefreshClosure refreshClosure = RefreshClosure.of(frameworkWiring, existing);
+        String blocker = refreshClosure.blocker(reloadable);
+        if (blocker != null) {
+            throw new IllegalStateException(blocker + "; restart Polarion instead");
         }
+        Collection<Bundle> closure = refreshClosure.bundles();
         List<String> dependents = closure.stream().filter(b -> !existing.contains(b)).map(Bundle::getSymbolicName).toList();
         if (!dependents.isEmpty()) {
             log.add("dependent bundles refreshed too: " + dependents);
@@ -139,8 +140,13 @@ public class RedeployService {
 
         // 1. take the old revisions out
         boolean adminPagesChanged = false;
+        Map<Bundle, ExtensionDescriptor> oldDescriptors = new LinkedHashMap<>();
+        Set<Bundle> readFromNewJar = new HashSet<>();
         for (Bundle bundle : closure) {
-            ExtensionDescriptor old = oldDescriptor(bundle, newJars.get(bundle.getSymbolicName()), log);
+            ExtensionDescriptor old = oldDescriptor(bundle, newJars.get(bundle.getSymbolicName()), log, readFromNewJar);
+            if (!readFromNewJar.contains(bundle)) {
+                oldDescriptors.put(bundle, old);
+            }
             for (ExtensionDescriptor.Webapp webapp : old.getWebapps()) {
                 if (tomcat.remove(webapp.name())) {
                     log.add("context /" + webapp.name() + " removed");
@@ -149,6 +155,26 @@ public class RedeployService {
             injector.remove(old, bundle.getSymbolicName(), classLoader(bundle));
             DescriptorCache.remove(bundle);
             adminPagesChanged |= !old.getAdministrationPages().isEmpty();
+        }
+
+        // Stopping a web application can make a platform bundle import dynamically from it, so the closure is read again.
+        String blockerAfterTakeOut;
+        try {
+            blockerAfterTakeOut = blocker(frameworkWiring, existing, closure, reloadable);
+        } catch (RuntimeException e) {
+            blockerAfterTakeOut = "the closure check failed: " + e.getClass().getSimpleName() + ": " + e.getMessage();
+        }
+        if (blockerAfterTakeOut != null) {
+            String outcome;
+            try {
+                outcome = putBackOldRevisions(closure, oldDescriptors, tomcat, injector, orphaned, log, restartRequired, adminPagesChanged)
+                        ? "; the old revisions are back, restart Polarion instead"
+                        : "; not every old revision is back, restart Polarion";
+            } catch (RuntimeException e) {
+                logger.error("Putting back the old revisions failed", e);
+                outcome = "; putting back the old revisions failed (" + e.getClass().getSimpleName() + ": " + e.getMessage() + "), restart Polarion";
+            }
+            throw new IllegalStateException(blockerAfterTakeOut + outcome);
         }
 
         // 2. change the framework; a failure here still lets step 3 put back what resolves
@@ -163,12 +189,26 @@ public class RedeployService {
         }
         // A bundle stays a change until it is put back, also when it never resolves.
         applied.keySet().forEach(JarFingerprints::markUnfinished);
+        boolean refreshSkipped = false;
         if (!existing.isEmpty()) {
-            // A timeout or an interrupt propagates: the refresh still runs, so nothing can be put back safely.
-            for (String error : refresh(frameworkWiring, existing)) {
-                errors.add("refresh: " + error);
+            // The old revisions stopped meanwhile. A refresh that reaches platform bundles would stop Polarion's own.
+            String blockerBeforeRefresh;
+            try {
+                blockerBeforeRefresh = blocker(frameworkWiring, existing, closure, reloadable);
+            } catch (RuntimeException e) {
+                blockerBeforeRefresh = "the closure check failed: " + e.getClass().getSimpleName() + ": " + e.getMessage();
             }
-            log.add("refresh finished");
+            if (blockerBeforeRefresh != null) {
+                refreshSkipped = true;
+                errors.add("refresh skipped: " + blockerBeforeRefresh + "; restart Polarion");
+                markDependentsUnfinished(frameworkWiring, existing, reloadable);
+            } else {
+                // A timeout or an interrupt propagates: the refresh still runs, so nothing can be put back safely.
+                for (String error : refresh(frameworkWiring, existing)) {
+                    errors.add("refresh: " + error);
+                }
+                log.add("refresh finished");
+            }
         }
 
         Set<Bundle> targets = new LinkedHashSet<>();
@@ -196,7 +236,10 @@ public class RedeployService {
                 adminPagesChanged |= putBack(bundle, tomcat, injector, log, restartRequired);
                 // The hash of the jar the change read, not of the file now: another build can land meanwhile.
                 String fingerprint = applied.get(bundle);
-                if (fingerprint != null) {
+                if (refreshSkipped) {
+                    // Its dependents may still use the old revision, so the change is not finished.
+                    JarFingerprints.markUnfinished(bundle);
+                } else if (fingerprint != null) {
                     JarFingerprints.put(bundle, fingerprint);
                 }
             } catch (BundleException | RuntimeException e) {
@@ -229,6 +272,81 @@ public class RedeployService {
         if (failure instanceof RuntimeException runtimeException) {
             throw runtimeException;
         }
+    }
+
+    /**
+     * @return why a refresh must not run now, or {@code null}; a closure that grew past the bundles taken out blocks it too
+     */
+    @Nullable
+    private static String blocker(@NotNull FrameworkWiring frameworkWiring, @NotNull List<Bundle> existing,
+                                  @NotNull Collection<Bundle> closure, @NotNull Predicate<Bundle> reloadable) {
+        RefreshClosure now = RefreshClosure.of(frameworkWiring, existing);
+        String blocker = now.blocker(reloadable);
+        if (blocker != null) {
+            return blocker;
+        }
+        List<String> added = now.bundles().stream().filter(bundle -> !closure.contains(bundle)).map(Bundle::getSymbolicName).toList();
+        return added.isEmpty() ? null : "Refresh would reach " + added + ", which were not taken out";
+    }
+
+    /**
+     * An extension that still uses a revision the skipped refresh left behind comes back in the next scan.
+     */
+    private static void markDependentsUnfinished(@NotNull FrameworkWiring frameworkWiring, @NotNull List<Bundle> existing,
+                                                 @NotNull Predicate<Bundle> reloadable) {
+        try {
+            frameworkWiring.getDependencyClosure(existing).stream()
+                    .filter(bundle -> !existing.contains(bundle) && reloadable.test(bundle) && bundle.getState() != Bundle.UNINSTALLED)
+                    .forEach(JarFingerprints::markUnfinished);
+        } catch (RuntimeException e) {
+            logger.warn("Reading the dependents of a skipped refresh failed", e);
+        }
+    }
+
+    /**
+     * Puts the contexts and contributions of the unchanged old revisions back, after the change was called off.
+     *
+     * @return whether every old revision is back
+     */
+    private boolean putBackOldRevisions(@NotNull Collection<Bundle> closure, @NotNull Map<Bundle, ExtensionDescriptor> oldDescriptors,
+                                        @NotNull TomcatDeployer tomcat, @NotNull ContributionInjector injector, @NotNull Set<String> orphaned,
+                                        @NotNull List<String> log, @NotNull List<String> restartRequired, boolean adminPagesChanged) {
+        Set<String> names = new HashSet<>();
+        Set<String> unfinished = new HashSet<>();
+        Set<Bundle> back = new LinkedHashSet<>();
+        for (Bundle bundle : closure) {
+            names.add(bundle.getSymbolicName());
+            ExtensionDescriptor descriptor = oldDescriptors.get(bundle);
+            if (descriptor == null) {
+                log.add("WARNING " + bundle.getSymbolicName() + " is not back: its old descriptors are unreadable; restart Polarion");
+                unfinished.add(bundle.getSymbolicName());
+                JarFingerprints.markUnfinished(bundle);
+                continue;
+            }
+            List<String> rejected = new ArrayList<>();
+            try {
+                putBack(bundle, descriptor, tomcat, injector, log, restartRequired, rejected);
+            } catch (RuntimeException e) {
+                logger.error("Putting back " + bundle.getSymbolicName() + " failed", e);
+                log.add("WARNING " + bundle.getSymbolicName() + " is not back: " + e.getMessage() + "; restart Polarion");
+                rejected.add(bundle.getSymbolicName());
+            }
+            if (rejected.isEmpty()) {
+                back.add(bundle);
+            } else {
+                unfinished.add(bundle.getSymbolicName());
+                // The next scan reports it, so a rescan brings it back.
+                JarFingerprints.markUnfinished(bundle);
+            }
+        }
+        ContributionInjector.pendingSymbolicNames().stream()
+                .filter(name -> !names.contains(name) && !orphaned.contains(name))
+                .forEach(unfinished::add);
+        injector.finish(unfinished);
+        if (adminPagesChanged) {
+            reapplyAdminMenuOrder(tomcat, back, log);
+        }
+        return back.size() == closure.size();
     }
 
     private void changeFramework(@NotNull List<BundleChange> changes, @NotNull List<Bundle> installedNow,
@@ -287,7 +405,15 @@ public class RedeployService {
      */
     private static boolean putBack(@NotNull Bundle bundle, @NotNull TomcatDeployer tomcat, @NotNull ContributionInjector injector,
                                    @NotNull List<String> log, @NotNull List<String> restartRequired) {
-        ExtensionDescriptor descriptor = descriptor(bundle);
+        return putBack(bundle, descriptor(bundle), tomcat, injector, log, restartRequired, new ArrayList<>());
+    }
+
+    /**
+     * @param rejected collects the contexts Tomcat does not take
+     */
+    private static boolean putBack(@NotNull Bundle bundle, @NotNull ExtensionDescriptor descriptor, @NotNull TomcatDeployer tomcat,
+                                   @NotNull ContributionInjector injector, @NotNull List<String> log, @NotNull List<String> restartRequired,
+                                   @NotNull List<String> rejected) {
         DescriptorCache.put(bundle, descriptor);
         descriptor.getRestartRequiredReasons().forEach(r -> restartRequired.add(bundle.getSymbolicName() + ": " + r));
         descriptor.getWarnings().forEach(w -> log.add("WARNING " + bundle.getSymbolicName() + ": " + w));
@@ -297,6 +423,9 @@ public class RedeployService {
             }
             boolean added = tomcat.add(webapp, bundle.getSymbolicName());
             log.add("context /" + webapp.name() + (added ? " added" : " NOT added, see the Polarion log"));
+            if (!added) {
+                rejected.add(webapp.name());
+            }
         }
         injector.add(descriptor, bundle);
         return !descriptor.getAdministrationPages().isEmpty();
@@ -414,7 +543,8 @@ public class RedeployService {
      * between two builds, and object values are also matched by class loader.
      */
     @NotNull
-    private ExtensionDescriptor oldDescriptor(@NotNull Bundle bundle, @Nullable Path newJar, @NotNull List<String> log) {
+    private ExtensionDescriptor oldDescriptor(@NotNull Bundle bundle, @Nullable Path newJar, @NotNull List<String> log,
+                                              @NotNull Set<Bundle> readFromNewJar) {
         ExtensionDescriptor cached = DescriptorCache.get(bundle);
         if (cached != null) {
             return cached;
@@ -427,6 +557,7 @@ public class RedeployService {
                 throw e;
             }
             log.add("WARNING " + bundle.getSymbolicName() + ": old descriptors unreadable (" + e.getMessage() + "), using the new jar");
+            readFromNewJar.add(bundle);
             return descriptor(newJar);
         }
     }
