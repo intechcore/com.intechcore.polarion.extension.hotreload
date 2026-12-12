@@ -10,7 +10,7 @@
 
     <groupId>com.intechcore.polarion.extensions</groupId>
     <artifactId>com.intechcore.polarion.extension.hotreload</artifactId>
-    <version>1.0.1</version>
+    <version>1.0.2-SNAPSHOT</version>
     <packaging>jar</packaging>
 
     <name>Hot Reload for Polarion ALM</name>
