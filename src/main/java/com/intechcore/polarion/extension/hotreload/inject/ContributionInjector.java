@@ -181,8 +181,16 @@ public class ContributionInjector {
             log.add("WARNING HiveMind configuration " + ExtensionDescriptor.ADMINISTRATION_PAGE_EXTENDERS + " not found, not synchronized");
             return;
         }
-        Reflect.call(point, "getElements");
-        List<?> declared = (List<?>) Reflect.getField(point, "_elements");
+        syncElements(point, menu);
+    }
+
+    /**
+     * {@code getElements()} builds the elements lazily: until something reads them, it returns a proxy and
+     * {@code _elements} stays {@code null}. Copying the proxy builds them. Holders of that proxy get the new list too.
+     */
+    static void syncElements(@NotNull Object point, @NotNull List<Object> menu) {
+        List<?> elements = (List<?>) Reflect.call(point, "getElements");
+        List<?> declared = new ArrayList<>(elements);
 
         Set<Object> inMenu = Collections.newSetFromMap(new IdentityHashMap<>());
         inMenu.addAll(menu);
@@ -195,9 +203,8 @@ public class ContributionInjector {
         List<Object> unmodifiable = Collections.unmodifiableList(next);
 
         Reflect.setField(point, "_elements", unmodifiable);
-        Object proxy = Reflect.getField(point, "_elementsProxy");
-        if (proxy != null && Reflect.hasField(proxy, "_inner")) {
-            Reflect.setField(proxy, "_inner", unmodifiable);
+        if (Reflect.hasField(elements, "_inner")) {
+            Reflect.setField(elements, "_inner", unmodifiable);
         }
     }
 
