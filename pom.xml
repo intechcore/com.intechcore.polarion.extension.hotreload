@@ -112,6 +112,13 @@
             <version>1.0.1</version>
             <scope>provided</scope>
         </dependency>
+
+        <!-- HiveMind logs through commons-logging; Polarion provides it at runtime. The parent manages the version. -->
+        <dependency>
+            <groupId>commons-logging</groupId>
+            <artifactId>commons-logging</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <profiles>
