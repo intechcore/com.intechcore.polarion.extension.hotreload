@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- A rescan that changed administration pages failed on Polarion 2612 with a `NullPointerException`:
+  HiveMind had not built the administration pages configuration yet.
+
 ## [1.0.1] - 2026-12-12
 
 - Maintenance release: dependency and CI updates.
